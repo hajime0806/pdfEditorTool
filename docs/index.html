@@ -528,9 +528,25 @@ setMode("cover");
 log("PDF エンジンを読み込みます。");
 try {
   const engine = await import("./lib/mupdf.js");
+  const seenEngineMessages = new Set();
+  let xrefNoteShown = false;
+  const engineMessage = (message, isError) => {
+    const text = String(message);
+    if (/cannot find object in xref|cannot load object .* into cache/.test(text)) {
+      // 参照が壊れた PDF は MuPDF が修復して開く。同じ警告が描画のたびに出るため、1回だけ平文で知らせる。
+      if (!xrefNoteShown) {
+        xrefNoteShown = true;
+        log("この PDF には壊れた参照があります。修復して開いています（表示と編集は続行できます）。");
+      }
+      return;
+    }
+    if (seenEngineMessages.has(text)) return;
+    seenEngineMessages.add(text);
+    log(isError ? `エンジンのエラー：${text}` : `エンジンの警告：${text}`, isError);
+  };
   engine.setLog({
-    error: (message) => log(`エンジンのエラー：${message}`, true),
-    warning: (message) => log(`エンジンの警告：${message}`),
+    error: (message) => engineMessage(message, true),
+    warning: (message) => engineMessage(message, false),
   });
   mupdf = engine;
   log("準備ができました。PDF を開くか、サンプルで試してください。");
