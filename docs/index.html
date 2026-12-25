@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<!-- 外部通信なし。'unsafe-inline' はこのファイル内の CSS/JS 用、'wasm-unsafe-eval' は MuPDF の WASM 実行用。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF書き込み編集ツール（試作）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: 12px 20px; max-width: 900px; font-family: sans-serif; color: #222; background: #f3f3f3; }
+  h1 { font-size: 20px; margin: 4px 0; }
+  p { font-size: 13px; margin: 6px 0; line-height: 1.6; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+  button { min-height: 44px; min-width: 44px; padding: 8px 14px; font-size: 16px; border: 1px solid #888; border-radius: 8px; background: #fff; color: #222; }
+  button:disabled { opacity: .45; }
+  button[aria-pressed="true"] { background: #1f5fbf; border-color: #1f5fbf; color: #fff; }
+  label { font-size: 14px; }
+  #writeText { display: block; width: 100%; min-height: 44px; margin-top: 4px; padding: 8px; font-size: 16px; border: 1px solid #888; border-radius: 8px; }
+  #pageBox { position: relative; background: #fff; box-shadow: 0 0 0 1px #999; overflow: hidden; }
+  #pageCanvas { display: block; width: 100%; touch-action: none; cursor: crosshair; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #selection { position: absolute; background: rgba(31, 95, 191, .3); outline: 1px solid #1f5fbf; pointer-events: none; }
+  #log { height: 240px; overflow: auto; margin: 4px 0 20px; padding: 8px; font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; background: #fff; border: 1px solid #999; border-radius: 8px; }
+  #log .error { color: #b00020; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>PDF書き込み編集ツール（試作）</h1>
+<p>
+  本ツールは AGPL-3.0 で提供される MuPDF.js を使用しています。
+  <a href="https://github.com/hajime0806/pdfEditorTool" target="_blank" rel="noopener">ソースコード</a><br>
+  PDF の処理は端末の中だけで行います。
+</p>
+
+<div class="row">
+  <button id="openButton" type="button" disabled>PDFを開く</button>
+  <input id="fileInput" type="file" accept=".pdf" hidden>
+  <button id="sampleButton" type="button" disabled>サンプルで試す</button>
+</div>
+<div class="row">
+  <button id="prevButton" type="button" aria-label="前のページ" disabled>‹</button>
+  <span id="pageLabel">- / -</span>
+  <button id="nextButton" type="button" aria-label="次のページ" disabled>›</button>
+</div>
+<div class="row">
+  <button id="coverMode" type="button" aria-pressed="true">隠す＋書く</button>
+  <button id="redactMode" type="button" aria-pressed="false">完全に消す</button>
+</div>
+<p id="modeHelp"></p>
+<label>書き込む文字（「隠す＋書く」用）
+  <input id="writeText" type="text" autocomplete="off">
+</label>
+<div class="row">
+  <button id="saveButton" type="button" disabled>保存する</button>
+  <button id="verifyButton" type="button" disabled>保存結果の文字を確認</button>
+  <a id="downloadLink" download="edited.pdf" hidden>edited.pdf をもう一度保存</a>
+</div>
+
+<div id="pageBox">
+  <canvas id="pageCanvas" width="1" height="1"></canvas>
+  <div id="selection" hidden></div>
+</div>
+
+<p>ログ</p>
+<div id="log" role="log"></div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const canvas = $("pageCanvas");
+const selection = $("selection");
+
+const FONT_URL = "./fonts/BIZUDPGothic-Regular.ttf";
+const MAX_CANVAS_PIXELS = 16000000; // iOS Safari の canvas 上限（約1677万画素）より小さくする
+const MIN_SELECTION_PT = 3;
+const MODE_HELP = {
+  cover: "範囲をドラッグすると、白い四角で隠して文字を書きます。下にある元の文字は、見えなくなるだけでデータには残ります。",
+  redact: "範囲をドラッグすると、その範囲の内容をデータから取り除きます。元に戻す機能はありません。",
+};
+
+let mupdf = null;
+let font = null;        // 同梱フォント（全文書で共用）
+let doc = null;         // 編集中の PDFDocument
+let fontRef = null;     // doc に埋め込んだフォントの参照
+let pageIndex = 0;
+let pageCount = 0;
+let view = null;        // 表示中ページの { scale, originX, originY }
+let mode = "cover";
+let busy = false;
+let savedBytes = null;
+let editedAfterSave = false;
+let downloadUrl = null;
+let drag = null;
+
+/* ---------- 共通 ---------- */
+
+function log(message, isError = false) {
+  const line = document.createElement("div");
+  if (isError) line.className = "error";
+  line.textContent = `[${new Date().toLocaleTimeString("ja-JP")}] ${message}`;
+  $("log").append(line);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function logError(where, error) {
+  console.error(error);
+  log(`エラー（${where}）：${error?.message ?? String(error)}`, true);
+}
+
+function refreshUi() {
+  const ready = mupdf !== null && !busy;
+  $("openButton").disabled = !ready;
+  $("sampleButton").disabled = !ready;
+  $("prevButton").disabled = !ready || !doc || pageIndex <= 0;
+  $("nextButton").disabled = !ready || !doc || pageIndex >= pageCount - 1;
+  $("saveButton").disabled = !ready || !doc;
+  $("verifyButton").disabled = !ready || !savedBytes;
+  $("pageLabel").textContent = doc ? `${pageIndex + 1} / ${pageCount}` : "- / -";
+}
+
+// 操作を1つずつ実行し、失敗は必ずログに出す
+async function run(name, action) {
+  if (busy) {
+    log(`処理中のため「${name}」は実行しませんでした。`);
+    return;
+  }
+  busy = true;
+  refreshUi();
+  try {
+    await action();
+  } catch (error) {
+    logError(name, error);
+  } finally {
+    busy = false;
+    refreshUi();
+  }
+}
+
+// keep() に渡した MuPDF オブジェクトを、最後に逆順で destroy する
+function withScope(action) {
+  const items = [];
+  const keep = (item) => { items.push(item); return item; };
+  try {
+    return action(keep);
+  } finally {
+    while (items.length) items.pop().destroy();
+  }
+}
+
+/* ---------- フォントと文字 ---------- */
+
+async function loadFont() {
+  if (font) return font;
+  log("同梱フォントを読み込みます。");
+  const response = await fetch(FONT_URL);
+  if (!response.ok) throw new Error(`フォントを読めませんでした（HTTP ${response.status}）`);
+  const data = await response.arrayBuffer();
+  font = withScope((keep) => new mupdf.Font("BIZUDPGothic-Regular", keep(new mupdf.Buffer(data))));
+  log("同梱フォントを読み込みました。");
+  return font;
+}
+
+// 文字列を、PDF に書くグリフ番号（16進）と、文字サイズ1あたりの幅に変換する
+function encodeText(text) {
+  let hex = "";
+  let width = 0;
+  const missing = [];
+  for (const char of text) {
+    const gid = font.encodeCharacter(char.codePointAt(0));
+    if (gid <= 0) {
+      missing.push(char);
+      continue;
+    }
+    hex += gid.toString(16).padStart(4, "0");
+    width += font.advanceGlyph(gid);
+  }
+  if (missing.length) throw new Error(`同梱フォントに無い文字があります：${missing.join(" ")}`);
+  return { hex, width };
+}
+
+const num = (value) => {
+  if (!Number.isFinite(value)) throw new Error("座標の計算結果が数値になりません。");
+  return value.toFixed(6);
+};
+
+/* ---------- 文書を開く・表示する ---------- */
+
+function adoptDocument(newDoc, newFontRef, name) {
+  const count = newDoc.countPages();
+  if (count < 1) throw new Error("ページがありません。");
+  fontRef?.destroy();
+  doc?.destroy();
+  doc = newDoc;
+  fontRef = newFontRef;
+  pageIndex = 0;
+  pageCount = count;
+  view = null;
+  savedBytes = null;
+  editedAfterSave = false;
+  if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+  downloadUrl = null;
+  $("downloadLink").hidden = true;
+  $("downloadLink").removeAttribute("href");
+  log(`開きました：${name}（${pageCount}ページ）`);
+}
+
+async function openFile(file) {
+  log(`読み込みます：${file.name}（${file.size.toLocaleString()} バイト）`);
+  const opened = mupdf.Document.openDocument(await file.arrayBuffer(), "application/pdf");
+  try {
+    if (!opened.isPDF()) throw new Error("PDF ではないファイルです。");
+    if (opened.needsPassword()) throw new Error("パスワード付きの PDF には、この試作は対応していません。");
+    adoptDocument(opened, null, file.name);
+  } catch (error) {
+    if (doc !== opened) opened.destroy();
+    throw error;
+  }
+  renderPage();
+}
+
+async function openSample() {
+  await loadFont();
+  log("サンプル PDF を作ります。");
+  const lines = [
+    "工事日報（試作用サンプル）",
+    "本日の作業：1階スラブ配筋検査を実施した。",
+    "機密番号：1234-5678（担当：髙橋﨑）",
+  ];
+  const content = lines
+    .map((line, i) => `BT /PwF0 16 Tf 1 0 0 1 60 ${760 - i * 40} Tm <${encodeText(line).hex}> Tj ET\n`)
+    .join("");
+  const sample = new mupdf.PDFDocument();
+  let sampleFont = null;
+  try {
+    sampleFont = sample.addFont(font);
+    withScope((keep) => {
+      const resources = keep(sample.newDictionary());
+      const fonts = keep(resources.put("Font", sample.newDictionary()));
+      fonts.put("PwF0", sampleFont);
+      const page = keep(sample.addPage([0, 0, 595, 842], 0, resources, keep(new mupdf.Buffer(content))));
+      sample.insertPage(-1, page);
+    });
+    adoptDocument(sample, sampleFont, "サンプル");
+  } catch (error) {
+    if (doc !== sample) {
+      sampleFont?.destroy();
+      sample.destroy();
+    }
+    throw error;
+  }
+  renderPage();
+}
+
+function renderPage() {
+  view = null; // 描画に失敗した時、古い座標で編集させない
+  withScope((keep) => {
+    const page = keep(doc.loadPage(pageIndex));
+    const [x0, y0, x1, y1] = page.getBounds();
+    const width = x1 - x0;
+    const height = y1 - y0;
+    if (!(width > 0 && height > 0)) throw new Error("ページの大きさを取得できません。");
+
+    const cssWidth = $("pageBox").clientWidth;
+    let scale = (cssWidth * (window.devicePixelRatio || 1)) / width;
+    scale = Math.min(scale, Math.sqrt(MAX_CANVAS_PIXELS / (width * height)));
+
+    const pixmap = keep(page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false));
+    const w = pixmap.getWidth();
+    const h = pixmap.getHeight();
+    const stride = pixmap.getStride();
+    const n = pixmap.getNumberOfComponents();
+    if (n !== 3) throw new Error(`想定外の画素形式です（成分数 ${n}）。`);
+
+    const image = new ImageData(w, h);
+    const source = pixmap.getPixels(); // WASM メモリを直接見ているので、ここですぐ写す
+    const target = image.data;
+    for (let y = 0, t = 0; y < h; y++) {
+      for (let x = 0, s = y * stride; x < w; x++, s += 3, t += 4) {
+        target[t] = source[s];
+        target[t + 1] = source[s + 1];
+        target[t + 2] = source[s + 2];
+        target[t + 3] = 255;
+      }
+    }
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext("2d").putImageData(image, 0, 0);
+    view = { scale, originX: pixmap.getX(), originY: pixmap.getY() };
+    log(`${pageIndex + 1}ページ目を表示しました（${width.toFixed(1)} × ${height.toFixed(1)} pt）。`);
+  });
+}
+
+function movePage(step) {
+  const previous = pageIndex;
+  pageIndex = Math.min(pageCount - 1, Math.max(0, pageIndex + step));
+  if (pageIndex !== previous) renderPage();
+}
+
+/* ---------- 編集 ----------
+   範囲は MuPDF のページ座標（左上原点・下向き・ページ回転を適用済み）で受け取る。
+   注釈の setRect はこの座標をそのまま受け取る。ページ内容へ直接書く時は、
+   getTransform()（PDF座標→ページ座標。回転を含む）の逆行列で PDF 座標へ変換する。 */
+
+function getPageToPdfMatrix(page) {
+  const matrix = page.getTransform();
+  const valid = matrix.length === 6 && matrix.every(Number.isFinite);
+  const det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+  if (!valid || Math.abs(det) < 1e-9) {
+    throw new Error("ページの回転を含む座標変換を取得できないため、処理を止めました。");
+  }
+  return mupdf.Matrix.invert(matrix);
+}
+
+// ページの Resources に同梱フォントを登録し、その名前を返す
+function registerFont(pageObject, keep) {
+  let resources = keep(pageObject.getInheritable("Resources"));
+  if (!resources.isDictionary()) resources = keep(pageObject.put("Resources", doc.newDictionary()));
+  let fonts = keep(resources.get("Font"));
+  if (!fonts.isDictionary()) fonts = keep(resources.put("Font", doc.newDictionary()));
+  for (let i = 0; ; i++) {
+    const name = `PwF${i}`;
+    const existing = keep(fonts.get(name));
+    if (existing.isNull()) {
+      fonts.put(name, fontRef);
+      return name;
+    }
+    if (existing.isIndirect() && existing.asIndirect() === fontRef.asIndirect()) return name;
+  }
+}
+
+async function coverAndWrite(rect) {
+  const text = $("writeText").value;
+  if (text) await loadFont();
+  const [x0, y0, x1, y1] = rect;
+  const width = x1 - x0;
+  const height = y1 - y0;
+  // 文書を変更する前に、書けない文字がないかを確かめる
+  const encoded = text ? encodeText(text) : null;
+
+  withScope((keep) => {
+    const page = keep(doc.loadPage(pageIndex));
+    const inverse = getPageToPdfMatrix(page);
+    const pageObject = keep(page.getObject());
+
+    let content = `\nQ\nq\n${inverse.map(num).join(" ")} cm\n`;
+    content += `1 1 1 rg ${num(x0)} ${num(y0)} ${num(width)} ${num(height)} re f\n`;
+    if (encoded) {
+      const size = Math.min(height * 0.8, (width * 0.96) / Math.max(encoded.width, 0.001));
+      const baseline = y0 + (height - size) / 2 + size * 0.88;
+      if (!fontRef) fontRef = doc.addFont(font);
+      const fontName = registerFont(pageObject, keep);
+      content += `BT 0 0 0 rg /${fontName} ${num(size)} Tf 1 0 0 -1 ${num(x0 + width * 0.02)} ${num(baseline)} Tm <${encoded.hex}> Tj ET\n`;
+      log(`文字サイズ ${size.toFixed(1)} pt で書きます。${size < 5 ? "範囲が狭いため、かなり小さい文字です。" : ""}`);
+    }
+    content += "Q\n";
+
+    // 元の内容を q … Q で囲み、その後ろへ「四角→文字」の順に足す
+    const before = keep(doc.addStream(keep(new mupdf.Buffer("q\n")), {}));
+    const after = keep(doc.addStream(keep(new mupdf.Buffer(content)), {}));
+    const oldContents = keep(pageObject.get("Contents"));
+    const newContents = keep(doc.newArray());
+    newContents.push(before);
+    if (oldContents.isArray()) {
+      for (let i = 0; i < oldContents.length; i++) newContents.push(keep(oldContents.get(i)));
+    } else if (oldContents.isStream()) {
+      newContents.push(oldContents);
+    }
+    newContents.push(after);
+    pageObject.put("Contents", newContents);
+  });
+
+  editedAfterSave = true;
+  log(text ? `白い四角で隠し、「${text}」を書きました。` : "入力欄が空のため、白い四角で隠すだけにしました。");
+  renderPage();
+}
+
+function redact(rect) {
+  const applied = withScope((keep) => {
+    const page = keep(doc.loadPage(pageIndex));
+    getPageToPdfMatrix(page); // 座標変換が取れないページでは消去しない
+
+    // applyRedactions はページ内の墨消し注釈をすべて適用するため、元からある分は確認を取る
+    const existing = page.getAnnotations().map(keep).filter((annot) => annot.getType() === "Redact").length;
+    if (existing && !window.confirm(`このページには元から未適用の墨消し指定が${existing}件あり、同時に適用されます。続けますか？`)) {
+      return false;
+    }
+
+    const annot = keep(page.createAnnotation("Redact"));
+    annot.setRect(rect);
+    page.applyRedactions(
+      false, // 黒い四角は描かない
+      mupdf.PDFPage.REDACT_IMAGE_PIXELS,
+      mupdf.PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED,
+      mupdf.PDFPage.REDACT_TEXT_REMOVE,
+    );
+    return true;
+  });
+  if (!applied) {
+    log("「完全に消す」を取りやめました。");
+    return;
+  }
+  editedAfterSave = true;
+  log("選んだ範囲の内容を消しました。保存後に「保存結果の文字を確認」で確かめてください。");
+  renderPage();
+}
+
+/* ---------- 保存と確認 ---------- */
+
+function save() {
+  log("保存用の PDF を作ります（全体を書き直し）。");
+  // MuPDF の書き出し指定では、deflate 圧縮は compress という名前
+  savedBytes = withScope((keep) => keep(doc.saveToBuffer("garbage=compact,compress")).asUint8Array().slice());
+  editedAfterSave = false;
+
+  if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+  downloadUrl = URL.createObjectURL(new Blob([savedBytes], { type: "application/pdf" }));
+  const link = $("downloadLink");
+  link.href = downloadUrl;
+  link.hidden = false;
+  link.click();
+  log(`edited.pdf を作りました（${savedBytes.length.toLocaleString()} バイト）。保存が始まらない時は「もう一度保存」を押してください。`);
+}
+
+function verifySaved() {
+  if (editedAfterSave) log("注意：保存した後に編集があります。以下は、前回保存した時点の内容です。");
+  withScope((keep) => {
+    const saved = keep(mupdf.Document.openDocument(savedBytes, "application/pdf"));
+    const page = keep(saved.loadPage(pageIndex));
+    const text = keep(page.toStructuredText()).asText();
+    log(`保存結果の${pageIndex + 1}ページ目から取れた文字：\n${text.trim() || "（文字はありません）"}`);
+  });
+}
+
+/* ---------- 範囲選択 ---------- */
+
+function canvasPoint(event) {
+  const box = canvas.getBoundingClientRect();
+  return {
+    x: Math.min(box.width, Math.max(0, event.clientX - box.left)),
+    y: Math.min(box.height, Math.max(0, event.clientY - box.top)),
+    boxWidth: box.width,
+    boxHeight: box.height,
+  };
+}
+
+function showSelection(a, b) {
+  selection.style.left = `${Math.min(a.x, b.x)}px`;
+  selection.style.top = `${Math.min(a.y, b.y)}px`;
+  selection.style.width = `${Math.abs(a.x - b.x)}px`;
+  selection.style.height = `${Math.abs(a.y - b.y)}px`;
+  selection.hidden = false;
+}
+
+function endDrag() {
+  drag = null;
+  selection.hidden = true;
+}
+
+// canvas 上の表示位置 → MuPDF のページ座標
+function toPagePoint(point) {
+  return [
+    ((point.x / point.boxWidth) * canvas.width + view.originX) / view.scale,
+    ((point.y / point.boxHeight) * canvas.height + view.originY) / view.scale,
+  ];
+}
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (!doc || !view || busy || drag || !event.isPrimary || event.button !== 0) return;
+  event.preventDefault();
+  canvas.setPointerCapture(event.pointerId);
+  drag = { id: event.pointerId, start: canvasPoint(event) };
+  showSelection(drag.start, drag.start);
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (drag?.id === event.pointerId) showSelection(drag.start, canvasPoint(event));
+});
+
+canvas.addEventListener("pointercancel", (event) => {
+  if (drag?.id === event.pointerId) endDrag();
+});
+
+canvas.addEventListener("pointerup", (event) => {
+  if (drag?.id !== event.pointerId) return;
+  const start = drag.start;
+  const end = canvasPoint(event);
+  endDrag();
+  if (!view) return;
+  const [ax, ay] = toPagePoint(start);
+  const [bx, by] = toPagePoint(end);
+  const rect = [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+  if (rect[2] - rect[0] < MIN_SELECTION_PT || rect[3] - rect[1] < MIN_SELECTION_PT) {
+    log("選んだ範囲が小さすぎるため、何もしませんでした。");
+    return;
+  }
+  if (mode === "cover") run("隠す＋書く", () => coverAndWrite(rect));
+  else run("完全に消す", () => redact(rect));
+});
+
+/* ---------- ボタン ---------- */
+
+function setMode(next) {
+  mode = next;
+  $("coverMode").setAttribute("aria-pressed", String(mode === "cover"));
+  $("redactMode").setAttribute("aria-pressed", String(mode === "redact"));
+  $("modeHelp").textContent = MODE_HELP[mode];
+}
+
+$("openButton").addEventListener("click", () => $("fileInput").click());
+$("fileInput").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (file) await run("PDFを開く", () => openFile(file));
+  event.target.value = ""; // 同じファイルをもう一度選べるようにする
+});
+$("sampleButton").addEventListener("click", () => run("サンプルで試す", openSample));
+$("prevButton").addEventListener("click", () => run("前のページ", () => movePage(-1)));
+$("nextButton").addEventListener("click", () => run("次のページ", () => movePage(1)));
+$("coverMode").addEventListener("click", () => setMode("cover"));
+$("redactMode").addEventListener("click", () => setMode("redact"));
+$("saveButton").addEventListener("click", () => run("保存する", save));
+$("verifyButton").addEventListener("click", () => run("保存結果の文字を確認", verifySaved));
+
+window.addEventListener("error", (event) => logError("画面", event.error ?? event.message));
+window.addEventListener("unhandledrejection", (event) => logError("画面", event.reason));
+
+/* ---------- 起動 ---------- */
+
+setMode("cover");
+log("PDF エンジンを読み込みます。");
+try {
+  const engine = await import("./lib/mupdf.js");
+  engine.setLog({
+    error: (message) => log(`エンジンのエラー：${message}`, true),
+    warning: (message) => log(`エンジンの警告：${message}`),
+  });
+  mupdf = engine;
+  log("準備ができました。PDF を開くか、サンプルで試してください。");
+} catch (error) {
+  logError("PDF エンジンの読み込み", error);
+}
+refreshUi();
+</script>
+</body>
+</html>
